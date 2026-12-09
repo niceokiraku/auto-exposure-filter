@@ -1,0 +1,110 @@
+/* Bilateral grid for the "Contrast Preservation" option.
+ *
+ * The grid holds, for each coarse screen cell and each brightness band, the
+ * average brightness of the nearby pixels that fall into that band. Looking a
+ * pixel up in it (in auto_exposure.effect) gives the brightness of its
+ * surroundings while ignoring neighbours that are much brighter or darker,
+ * so a dark wall next to a bright window is judged by the wall alone and no
+ * dark halo appears at the edge.
+ *
+ * Constants shared with plugin-main.c: 8 low-res pixels per grid cell
+ * (GRID_CELL_PX) and the 16-pixel splat window (2 * GRID_CELL_PX). */
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float2 tap_step;
+uniform float2 low_size;
+uniform float2 grid_cells;
+uniform float grid_bins;
+
+sampler_state linear_clamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+/* Pass 1: shrink the premultiplied input to a small luma image. Each output
+ * pixel averages a 4x4 spread of bilinear taps over its footprint so small
+ * bright objects don't flicker in and out as they move. Stores the
+ * premultiplied luma and the alpha, so that later dividing one by the other
+ * gives an alpha-weighted average. */
+float4 PSLuma(VertData v_in) : TARGET
+{
+	float2 acc = float2(0.0, 0.0);
+	for (int j = 0; j < 4; j++) {
+		for (int i = 0; i < 4; i++) {
+			float2 offset = (float2(i, j) - 1.5) * tap_step;
+			float4 c = image.SampleLevel(linear_clamp, v_in.uv + offset, 0.0);
+			acc += float2(dot(c.rgb, float3(0.2126, 0.7152, 0.0722)), c.a);
+		}
+	}
+	return float4(acc / 16.0, 0.0, 1.0);
+}
+
+/* Pass 2: fill the grid. The output is grid_bins tiles side by side, one
+ * per brightness band, each grid_cells wide. Every grid texel gathers the
+ * low-res pixels within one cell of its centre (tent weight in space) whose
+ * brightness is within one band of its own (tent weight in brightness). */
+float4 PSSplat(VertData v_in) : TARGET
+{
+	float tx = v_in.uv.x * grid_cells.x * grid_bins;
+	float band = floor(tx / grid_cells.x);
+	float cell_x = floor(tx - band * grid_cells.x);
+	float cell_y = floor(v_in.uv.y * grid_cells.y);
+
+	float2 center = (float2(cell_x, cell_y) + 0.5) * 8.0;
+	float2 start = center - 8.0;
+
+	float sum = 0.0;
+	float weight_sum = 0.0;
+	for (int j = 0; j < 16; j++) {
+		for (int i = 0; i < 16; i++) {
+			float2 p = start + float2(i, j);
+			float inside = step(0.0, p.x) * step(p.x, low_size.x - 1.0) * step(0.0, p.y) *
+				       step(p.y, low_size.y - 1.0);
+			float2 pc = clamp(p, float2(0.0, 0.0), low_size - 1.0);
+			float4 s = image.Load(int3(pc, 0));
+
+			float2 d = abs(p + 0.5 - center) / 8.0;
+			float w_space = max(0.0, 1.0 - d.x) * max(0.0, 1.0 - d.y);
+			float luma = s.g > 0.0 ? s.r / s.g : 0.0;
+			float w_range = max(0.0, 1.0 - abs(luma * (grid_bins - 1.0) - band));
+			float w = w_space * w_range * s.g * inside;
+
+			sum += w * luma;
+			weight_sum += w;
+		}
+	}
+	return float4(float2(sum, weight_sum) / 64.0, 0.0, 1.0);
+}
+
+technique Luma
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLuma(v_in);
+	}
+}
+
+technique Splat
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSSplat(v_in);
+	}
+}

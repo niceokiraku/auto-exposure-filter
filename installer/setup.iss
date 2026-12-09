@@ -3,7 +3,7 @@
 ; Requires the plugin to already be built in RelWithDebInfo (see README.md).
 
 #define MyAppName "Auto Exposure (Adaptive Brightness) for OBS Studio"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "nice okiraku"
 #define MyPluginId "auto-exposure-filter"
 #define MyBuildDir "..\build_x64\rundir\RelWithDebInfo"

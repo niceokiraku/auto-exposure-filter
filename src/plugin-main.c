@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <graphics/graphics.h>
 #include <plugin-support.h>
 #include <math.h>
+#include <stdio.h>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -39,6 +40,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define SETTING_BRIGHT_FADE_START "bright_fade_start"
 #define SETTING_BRIGHT_FADE_END "bright_fade_end"
 #define SETTING_SHOW_INDICATOR "show_indicator"
+#define SETTING_LOCAL_STRENGTH "local_strength"
 
 /* Side length (in pixels) of the small render target used to estimate
  * scene brightness. 32x32 = 1024 samples, enough for a stable percentile. */
@@ -51,6 +53,16 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
  * switched away), the last measurement no longer describes what is on screen. */
 #define STALE_SECONDS 0.5f
 
+/* Bilateral grid used by contrast preservation (see local_grid.effect).
+ * GRID_ROWS cells from top to bottom (about 60 px each at 1080p), as many
+ * columns as keep the cells square, GRID_BINS brightness bands, and
+ * GRID_CELL_PX low-res pixels per cell side. GRID_CELL_PX is also hard-coded
+ * in local_grid.effect. */
+#define GRID_ROWS 18
+#define GRID_MAX_COLS 64
+#define GRID_BINS 8
+#define GRID_CELL_PX 8
+
 struct auto_exposure_data {
 	obs_source_t *context;
 
@@ -61,6 +73,16 @@ struct auto_exposure_data {
 	gs_eparam_t *param_split_position;
 	gs_eparam_t *param_show_indicator;
 	gs_eparam_t *param_indicator_value;
+	gs_eparam_t *param_grid;
+	gs_eparam_t *param_local_strength;
+	gs_eparam_t *param_grid_cells;
+	gs_eparam_t *param_grid_bins;
+
+	gs_effect_t *grid_effect;
+	gs_texrender_t *low_texrender;
+	gs_texrender_t *grid_texrender;
+	bool grid_valid;
+	uint32_t grid_cols;
 
 	gs_texrender_t *input_texrender;
 	gs_texrender_t *measure_texrender;
@@ -83,6 +105,7 @@ struct auto_exposure_data {
 	float bright_fade_start;
 	float bright_fade_end;
 	bool show_indicator;
+	float local_strength;
 
 	/* running state */
 	float smoothed_log_luma;
@@ -126,6 +149,7 @@ static void auto_exposure_update(void *data, obs_data_t *settings)
 	filter->bright_fade_start = (float)obs_data_get_double(settings, SETTING_BRIGHT_FADE_START);
 	filter->bright_fade_end = (float)obs_data_get_double(settings, SETTING_BRIGHT_FADE_END);
 	filter->show_indicator = obs_data_get_bool(settings, SETTING_SHOW_INDICATOR);
+	filter->local_strength = (float)obs_data_get_double(settings, SETTING_LOCAL_STRENGTH);
 }
 
 static void auto_exposure_get_defaults(obs_data_t *settings)
@@ -145,6 +169,26 @@ static void auto_exposure_get_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, SETTING_BRIGHT_FADE_START, 0.70);
 	obs_data_set_default_double(settings, SETTING_BRIGHT_FADE_END, 0.80);
 	obs_data_set_default_bool(settings, SETTING_SHOW_INDICATOR, false);
+	obs_data_set_default_double(settings, SETTING_LOCAL_STRENGTH, 0.9);
+}
+
+/* Labels are kept short so the sliders keep their width; the explanation
+ * goes into the tooltip ("<text key>.Description") when the locale has one. */
+static void set_tooltip(obs_property_t *prop, const char *text_key)
+{
+	char key[128];
+	const char *tip;
+	snprintf(key, sizeof(key), "%s.Description", text_key);
+	if (obs_module_get_string(key, &tip))
+		obs_property_set_long_description(prop, tip);
+}
+
+static void add_slider(obs_properties_t *props, const char *setting, const char *text_key, double min, double max,
+		       double step)
+{
+	obs_property_t *prop =
+		obs_properties_add_float_slider(props, setting, obs_module_text(text_key), min, max, step);
+	set_tooltip(prop, text_key);
 }
 
 static obs_properties_t *auto_exposure_get_properties(void *data)
@@ -153,45 +197,39 @@ static obs_properties_t *auto_exposure_get_properties(void *data)
 
 	obs_properties_t *props = obs_properties_create();
 
-	obs_properties_add_float_slider(props, SETTING_PERCENTILE, obs_module_text("AutoExposure.Percentile"), 1.0,
-					99.0, 1.0);
-	obs_properties_add_float_slider(props, SETTING_METER_WIDTH, obs_module_text("AutoExposure.MeterWidth"), 0.0,
-					25.0, 1.0);
-
-	obs_properties_add_float_slider(props, SETTING_TARGET_BRIGHTNESS,
-					obs_module_text("AutoExposure.TargetBrightness"), 0.1, 0.9, 0.01);
-	obs_properties_add_float_slider(props, SETTING_STRENGTH, obs_module_text("AutoExposure.Strength"), 0.0, 1.0,
-					0.01);
-	obs_properties_add_float_slider(props, SETTING_SPEED, obs_module_text("AutoExposure.Speed"), 0.2, 8.0, 0.1);
-	obs_properties_add_float_slider(props, SETTING_MIN_GAIN, obs_module_text("AutoExposure.MinGain"), 0.2, 1.0,
-					0.01);
-	obs_properties_add_float_slider(props, SETTING_MAX_GAIN, obs_module_text("AutoExposure.MaxGain"), 1.0, 4.0,
-					0.01);
+	add_slider(props, SETTING_PERCENTILE, "AutoExposure.Percentile", 1.0, 99.0, 1.0);
+	add_slider(props, SETTING_METER_WIDTH, "AutoExposure.MeterWidth", 0.0, 25.0, 1.0);
+	add_slider(props, SETTING_TARGET_BRIGHTNESS, "AutoExposure.TargetBrightness", 0.1, 0.9, 0.01);
+	add_slider(props, SETTING_STRENGTH, "AutoExposure.Strength", 0.0, 1.0, 0.01);
+	add_slider(props, SETTING_SPEED, "AutoExposure.Speed", 0.2, 8.0, 0.1);
+	add_slider(props, SETTING_MIN_GAIN, "AutoExposure.MinGain", 0.2, 1.0, 0.01);
+	add_slider(props, SETTING_MAX_GAIN, "AutoExposure.MaxGain", 1.0, 4.0, 0.01);
+	add_slider(props, SETTING_LOCAL_STRENGTH, "AutoExposure.LocalStrength", 0.0, 1.0, 0.01);
 
 	/* Checkable groups: the group's checkbox is the bool setting itself, and
 	 * its sliders are greyed out while the feature is off. */
 	obs_properties_t *bypass = obs_properties_create();
 	obs_properties_add_text(bypass, "dark_fade_info", obs_module_text("AutoExposure.DarkFadeInfo"), OBS_TEXT_INFO);
-	obs_properties_add_float_slider(bypass, SETTING_DARK_FADE_START, obs_module_text("AutoExposure.DarkFadeStart"),
-					0.0, 1.0, 0.01);
-	obs_properties_add_float_slider(bypass, SETTING_DARK_FADE_END, obs_module_text("AutoExposure.DarkFadeEnd"), 0.0,
-					1.0, 0.01);
+	add_slider(bypass, SETTING_DARK_FADE_START, "AutoExposure.DarkFadeStart", 0.0, 1.0, 0.01);
+	add_slider(bypass, SETTING_DARK_FADE_END, "AutoExposure.DarkFadeEnd", 0.0, 1.0, 0.01);
 	obs_properties_add_text(bypass, "bright_fade_info", obs_module_text("AutoExposure.BrightFadeInfo"),
 				OBS_TEXT_INFO);
-	obs_properties_add_float_slider(bypass, SETTING_BRIGHT_FADE_START,
-					obs_module_text("AutoExposure.BrightFadeStart"), 0.0, 1.0, 0.01);
-	obs_properties_add_float_slider(bypass, SETTING_BRIGHT_FADE_END, obs_module_text("AutoExposure.BrightFadeEnd"),
-					0.0, 1.0, 0.01);
-	obs_properties_add_group(props, SETTING_AUTO_BYPASS, obs_module_text("AutoExposure.AutoBypass"),
-				 OBS_GROUP_CHECKABLE, bypass);
+	add_slider(bypass, SETTING_BRIGHT_FADE_START, "AutoExposure.BrightFadeStart", 0.0, 1.0, 0.01);
+	add_slider(bypass, SETTING_BRIGHT_FADE_END, "AutoExposure.BrightFadeEnd", 0.0, 1.0, 0.01);
+	obs_property_t *bypass_group = obs_properties_add_group(
+		props, SETTING_AUTO_BYPASS, obs_module_text("AutoExposure.AutoBypass"), OBS_GROUP_CHECKABLE, bypass);
+	set_tooltip(bypass_group, "AutoExposure.AutoBypass");
 
-	obs_properties_add_bool(props, SETTING_SHOW_INDICATOR, obs_module_text("AutoExposure.ShowIndicator"));
+	obs_property_t *indicator =
+		obs_properties_add_bool(props, SETTING_SHOW_INDICATOR, obs_module_text("AutoExposure.ShowIndicator"));
+	set_tooltip(indicator, "AutoExposure.ShowIndicator");
 
 	obs_properties_t *comparison = obs_properties_create();
-	obs_properties_add_float_slider(comparison, SETTING_SPLIT_POSITION,
-					obs_module_text("AutoExposure.SplitPosition"), 0.05, 0.95, 0.01);
-	obs_properties_add_group(props, SETTING_COMPARISON_MODE, obs_module_text("AutoExposure.ComparisonMode"),
-				 OBS_GROUP_CHECKABLE, comparison);
+	add_slider(comparison, SETTING_SPLIT_POSITION, "AutoExposure.SplitPosition", 0.05, 0.95, 0.01);
+	obs_property_t *comparison_group = obs_properties_add_group(props, SETTING_COMPARISON_MODE,
+								    obs_module_text("AutoExposure.ComparisonMode"),
+								    OBS_GROUP_CHECKABLE, comparison);
+	set_tooltip(comparison_group, "AutoExposure.ComparisonMode");
 
 	return props;
 }
@@ -202,6 +240,7 @@ static void *auto_exposure_create(obs_data_t *settings, obs_source_t *context)
 	filter->context = context;
 
 	char *effect_path = obs_module_file("auto_exposure.effect");
+	char *grid_effect_path = obs_module_file("local_grid.effect");
 
 	obs_enter_graphics();
 	filter->effect = gs_effect_create_from_file(effect_path, NULL);
@@ -212,16 +251,28 @@ static void *auto_exposure_create(obs_data_t *settings, obs_source_t *context)
 		filter->param_split_position = gs_effect_get_param_by_name(filter->effect, "split_pos");
 		filter->param_show_indicator = gs_effect_get_param_by_name(filter->effect, "show_indicator");
 		filter->param_indicator_value = gs_effect_get_param_by_name(filter->effect, "indicator_value");
+		filter->param_grid = gs_effect_get_param_by_name(filter->effect, "grid");
+		filter->param_local_strength = gs_effect_get_param_by_name(filter->effect, "local_strength");
+		filter->param_grid_cells = gs_effect_get_param_by_name(filter->effect, "grid_cells");
+		filter->param_grid_bins = gs_effect_get_param_by_name(filter->effect, "grid_bins");
 	} else {
 		obs_log(LOG_ERROR, "Failed to load auto_exposure.effect from %s", effect_path);
 	}
 
+	/* Optional: without it, contrast preservation is simply unavailable. */
+	filter->grid_effect = gs_effect_create_from_file(grid_effect_path, NULL);
+	if (!filter->grid_effect)
+		obs_log(LOG_WARNING, "Failed to load local_grid.effect from %s", grid_effect_path);
+
 	filter->input_texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	filter->measure_texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	filter->measure_stagesurface = gs_stagesurface_create(MEASURE_SIZE, MEASURE_SIZE, GS_RGBA);
+	filter->low_texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	filter->grid_texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	obs_leave_graphics();
 
 	bfree(effect_path);
+	bfree(grid_effect_path);
 
 	filter->gain = 1.0f;
 
@@ -243,6 +294,12 @@ static void auto_exposure_destroy(void *data)
 		gs_texrender_destroy(filter->measure_texrender);
 	if (filter->measure_stagesurface)
 		gs_stagesurface_destroy(filter->measure_stagesurface);
+	if (filter->grid_effect)
+		gs_effect_destroy(filter->grid_effect);
+	if (filter->low_texrender)
+		gs_texrender_destroy(filter->low_texrender);
+	if (filter->grid_texrender)
+		gs_texrender_destroy(filter->grid_texrender);
 	obs_leave_graphics();
 
 	bfree(filter);
@@ -451,6 +508,74 @@ static void auto_exposure_stage_measurement(struct auto_exposure_data *filter)
 	}
 }
 
+/* Draws one full-target pass of local_grid.effect into `texrender`. */
+static bool auto_exposure_grid_pass(struct auto_exposure_data *filter, gs_texrender_t *texrender, const char *technique,
+				    gs_texture_t *source, uint32_t cx, uint32_t cy)
+{
+	gs_texrender_reset(texrender);
+	if (!gs_texrender_begin(texrender, cx, cy))
+		return false;
+
+	struct vec4 clear_color;
+	vec4_zero(&clear_color);
+	gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
+
+	const bool previous_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	gs_effect_set_texture(gs_effect_get_param_by_name(filter->grid_effect, "image"), source);
+	while (gs_effect_loop(filter->grid_effect, technique))
+		gs_draw_sprite(source, 0, cx, cy);
+
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(previous_srgb);
+	gs_texrender_end(texrender);
+	return true;
+}
+
+/* Builds the bilateral grid from the captured input: shrink to a small luma
+ * image, then gather it into GRID_BINS brightness bands per cell. */
+static bool auto_exposure_build_grid(struct auto_exposure_data *filter)
+{
+	gs_texture_t *input = gs_texrender_get_texture(filter->input_texrender);
+	if (!filter->grid_effect || !input)
+		return false;
+
+	uint32_t cols = (uint32_t)((float)GRID_ROWS * (float)filter->input_cx / (float)filter->input_cy + 0.5f);
+	if (cols < 1)
+		cols = 1;
+	if (cols > GRID_MAX_COLS)
+		cols = GRID_MAX_COLS;
+	filter->grid_cols = cols;
+
+	uint32_t low_cx = cols * GRID_CELL_PX;
+	uint32_t low_cy = GRID_ROWS * GRID_CELL_PX;
+
+	struct vec2 tap_step;
+	vec2_set(&tap_step, 1.0f / (4.0f * (float)low_cx), 1.0f / (4.0f * (float)low_cy));
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->grid_effect, "tap_step"), &tap_step);
+	if (!auto_exposure_grid_pass(filter, filter->low_texrender, "Luma", input, low_cx, low_cy))
+		return false;
+
+	gs_texture_t *low = gs_texrender_get_texture(filter->low_texrender);
+	if (!low)
+		return false;
+
+	struct vec2 low_size, grid_cells;
+	vec2_set(&low_size, (float)low_cx, (float)low_cy);
+	vec2_set(&grid_cells, (float)cols, (float)GRID_ROWS);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->grid_effect, "low_size"), &low_size);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->grid_effect, "grid_cells"), &grid_cells);
+	gs_effect_set_float(gs_effect_get_param_by_name(filter->grid_effect, "grid_bins"), (float)GRID_BINS);
+	if (!auto_exposure_grid_pass(filter, filter->grid_texrender, "Splat", low, cols * GRID_BINS, GRID_ROWS))
+		return false;
+
+	return gs_texrender_get_texture(filter->grid_texrender) != NULL;
+}
+
 /* Returns 1.0 at `full_at`, 0.0 at `zero_at`, smoothly interpolated (and
  * clamped) in between. `full_at` and `zero_at` may be given in either
  * order; the ramp direction follows automatically. */
@@ -529,6 +654,11 @@ static void auto_exposure_video_render(void *data, gs_effect_t *unused)
 
 		if (filter->input_valid)
 			auto_exposure_stage_measurement(filter);
+
+		/* The grid only matters while brightening (it steers the
+		 * highlight taper), so it isn't built otherwise. */
+		filter->grid_valid = filter->input_valid && filter->local_strength > 0.0f && filter->gain > 1.0f &&
+				     auto_exposure_build_grid(filter);
 	}
 
 	gs_texture_t *input = filter->input_valid ? gs_texrender_get_texture(filter->input_texrender) : NULL;
@@ -543,6 +673,14 @@ static void auto_exposure_video_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(filter->param_split_position, filter->split_position);
 	gs_effect_set_bool(filter->param_show_indicator, filter->show_indicator);
 	gs_effect_set_float(filter->param_indicator_value, filter->correction_pct);
+
+	struct vec2 grid_cells;
+	vec2_set(&grid_cells, (float)filter->grid_cols, (float)GRID_ROWS);
+	gs_effect_set_texture(filter->param_grid,
+			      filter->grid_valid ? gs_texrender_get_texture(filter->grid_texrender) : NULL);
+	gs_effect_set_float(filter->param_local_strength, filter->grid_valid ? filter->local_strength : 0.0f);
+	gs_effect_set_vec2(filter->param_grid_cells, &grid_cells);
+	gs_effect_set_float(filter->param_grid_bins, (float)GRID_BINS);
 
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(false);

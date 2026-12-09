@@ -6,11 +6,37 @@ uniform float split_pos;
 uniform bool show_indicator;
 uniform float indicator_value;
 
+/* Contrast preservation (see local_grid.effect) */
+uniform texture2d grid;
+uniform float local_strength;
+uniform float2 grid_cells;
+uniform float grid_bins;
+
 sampler_state def_sampler {
 	Filter   = Linear;
 	AddressU = Clamp;
 	AddressV = Clamp;
 };
+
+/* Brightness of the pixel's surroundings, counting only neighbours of
+ * similar brightness: a trilinear lookup in the bilateral grid. Where the
+ * grid has (almost) no samples, it falls back to the pixel's own luma. */
+float SurroundingLuma(float2 uv, float luma)
+{
+	float band = saturate(luma) * (grid_bins - 1.0);
+	float band0 = min(floor(band), grid_bins - 1.0);
+	float band1 = min(band0 + 1.0, grid_bins - 1.0);
+
+	/* stay inside the band's own tile so filtering never mixes bands */
+	float x = clamp(uv.x * grid_cells.x, 0.5, grid_cells.x - 0.5);
+	float width = grid_cells.x * grid_bins;
+	float2 s0 = grid.SampleLevel(def_sampler, float2((band0 * grid_cells.x + x) / width, uv.y), 0.0).rg;
+	float2 s1 = grid.SampleLevel(def_sampler, float2((band1 * grid_cells.x + x) / width, uv.y), 0.0).rg;
+	float2 s = lerp(s0, s1, band - band0);
+
+	float fallback = 0.001;
+	return (s.x + luma * fallback) / (s.y + fallback);
+}
 
 struct VertData {
 	float4 pos : POSITION;
@@ -38,7 +64,17 @@ float4 PSAutoExposure(VertData v_in) : TARGET
 		 * so shadows are lifted while highlights stay close to the
 		 * original. The taper is 1 for black and falls toward 0 for white. */
 		float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-		float taper = pow(saturate(1.0 - luma), 3.0);
+
+		/* With contrast preservation the taper follows the brightness of
+		 * the surroundings instead of the pixel itself, so neighbouring
+		 * pixels get the same gain and their differences (texture,
+		 * shading, edges within a dark area) are kept instead of
+		 * flattened. */
+		float meter = luma;
+		if (local_strength > 0.0)
+			meter = lerp(luma, SurroundingLuma(v_in.uv, luma), local_strength);
+
+		float taper = pow(saturate(1.0 - meter), 3.0);
 		pixel_gain = 1.0 + (gain - 1.0) * taper;
 
 		/* Soft knee on the brightest channel: once the boost would push
